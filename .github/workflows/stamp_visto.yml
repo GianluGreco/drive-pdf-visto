@@ -1,1 +1,183 @@
+import io
+import json
+import math
+import os
+from datetime import datetime
+import pytz
+import fitz
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
+FOLDER_ID = "1WchbZgOdI2vjBJ9TCPtall_f0N6g_8be"
+TIMEZONE = "Europe/Rome"
+STAMP_TAG = "[STAMPED_VISTO]"
+
+
+def get_drive_service():
+  raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+  if not raw_json:
+    raise RuntimeError("Variabile d'ambiente GOOGLE_SERVICE_ACCOUNT_JSON mancante.")
+  info = json.loads(raw_json)
+  creds = service_account.Credentials.from_service_account_info(
+      info, scopes=["https://www.googleapis.com/auth/drive"]
+  )
+  return build("drive", "v3", credentials=creds)
+
+
+def apply_diagonal_visto(pdf_bytes: bytes, label: str = "VISTO") -> bytes:
+  doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+  try:
+    if len(doc) == 0:
+      raise ValueError("PDF senza pagine")
+
+    page = doc[0]
+    rect = page.rect
+
+    center_x = rect.width / 2.0
+    center_y = rect.height / 2.0
+    angle_deg = -35.0
+    rad = math.radians(angle_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    font_size = 56.0
+    font = fitz.Font("helv")
+    text_width = font.text_length(label, fontsize=font_size)
+    text_height = font_size * 0.72
+
+    local_x = -text_width / 2.0
+    local_y = text_height / 2.0
+    start_x = center_x + (local_x * cos_a - local_y * sin_a)
+    start_y = center_y + (local_x * sin_a + local_y * cos_a)
+
+    writer = fitz.TextWriter(rect)
+    writer.append(fitz.Point(start_x, start_y), label, font=font, fontsize=font_size)
+    writer.write_text(
+        page,
+        color=(0.78, 0.12, 0.12),
+        opacity=0.42,
+        morph=(
+            fitz.Point(center_x, center_y),
+            fitz.Matrix(cos_a, sin_a, -sin_a, cos_a, 0, 0),
+        ),
+    )
+
+    out_buf = io.BytesIO()
+    doc.save(out_buf)
+    return out_buf.getvalue()
+  finally:
+    doc.close()
+
+
+def get_or_create_folder(service, parent_id: str, folder_name: str) -> str:
+  safe_name = folder_name.replace("'", "\\'")
+  query = (
+      f"'{parent_id}' in parents and "
+      f"name = '{safe_name}' and "
+      "mimeType = 'application/vnd.google-apps.folder' and "
+      "trashed = false"
+  )
+  res = service.files().list(q=query, fields="files(id, name)", pageSize=1).execute()
+  items = res.get("files", [])
+  if items:
+    return items[0]["id"]
+
+  meta = {
+      "name": folder_name,
+      "mimeType": "application/vnd.google-apps.folder",
+      "parents": [parent_id],
+  }
+  created = service.files().create(body=meta, fields="id").execute()
+  return created["id"]
+
+
+def get_or_create_date_tree(service, root_id: str, year: str, month: str, day: str) -> str:
+  y_id = get_or_create_folder(service, root_id, year)
+  m_id = get_or_create_folder(service, y_id, month)
+  d_id = get_or_create_folder(service, m_id, day)
+  return d_id
+
+
+def download_pdf(service, file_id: str) -> bytes:
+  request = service.files().get_media(fileId=file_id)
+  buf = io.BytesIO()
+  downloader = MediaIoBaseDownload(buf, request)
+  done = False
+  while not done:
+    _, done = downloader.next_chunk()
+  return buf.getvalue()
+
+
+def main():
+  service = get_drive_service()
+  tz = pytz.timezone(TIMEZONE)
+  now = datetime.now(tz)
+
+  year = now.strftime("%Y")
+  month = now.strftime("%m")
+  day = now.strftime("%d")
+  date_prefix = now.strftime("%Y-%m-%d")
+
+  target_folder_id = get_or_create_date_tree(service, FOLDER_ID, year, month, day)
+
+  query = (
+      f"'{FOLDER_ID}' in parents and "
+      "mimeType = 'application/pdf' and "
+      "trashed = false"
+  )
+  page_token = None
+
+  while True:
+    resp = (
+        service.files()
+        .list(
+            q=query,
+            fields="nextPageToken, files(id, name, description, parents)",
+            pageSize=100,
+            pageToken=page_token,
+        )
+        .execute()
+    )
+
+    for f in resp.get("files", []):
+      file_id = f["id"]
+      original_name = f["name"]
+      desc = f.get("description") or ""
+
+      if STAMP_TAG in desc:
+        continue
+
+      pdf_bytes = download_pdf(service, file_id)
+      stamped_bytes = apply_diagonal_visto(pdf_bytes, label="VISTO")
+
+      new_name = (
+          original_name
+          if original_name.startswith(f"{date_prefix}_")
+          else f"{date_prefix}_{original_name}"
+      )
+      new_desc = f"{desc} {STAMP_TAG}".strip()
+      prev_parents = ",".join(f.get("parents", []))
+
+      media = MediaIoBaseUpload(
+          io.BytesIO(stamped_bytes), mimetype="application/pdf", resumable=False
+      )
+      update_kwargs = {
+          "fileId": file_id,
+          "body": {"name": new_name, "description": new_desc},
+          "media_body": media,
+          "addParents": target_folder_id,
+      }
+      if prev_parents:
+        update_kwargs["removeParents"] = prev_parents
+
+      service.files().update(**update_kwargs).execute()
+      print(f"Elaborato: {original_name} -> {new_name} (ID: {file_id})")
+
+    page_token = resp.get("nextPageToken")
+    if not page_token:
+      break
+
+
+if __name__ == "__main__":
+  main()
